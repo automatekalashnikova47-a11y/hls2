@@ -6,7 +6,7 @@
     <meta name="description" content="Live match stream player" />
     <meta name="author" content="Stream47" />
     <meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no" />
-    <meta name="referrer" content="strict-origin-when-cross-origin" />
+    <meta name="referrer" content="no-referrer" />
     <meta http-equiv="X-UA-Compatible" content="IE=edge" />
 
     <!-- Dependencies -->
@@ -28,7 +28,7 @@
         } catch (e) {}
       }
     </script>
-    <script id="aclib" type="text/javascript" src="https://acscdn.com/script/aclib.js" async onload="initAdcash()" onerror="void 0"></script>
+    <script id="aclib" type="text/javascript" src="https://acscdn.com/script/aclib.js" referrerpolicy="strict-origin-when-cross-origin" async onload="initAdcash()" onerror="void 0"></script>
 
     <!-- Keyboard/Right-click Protection -->
     <script>
@@ -374,6 +374,7 @@
         let retryCount = 0;
         let lastMediaRecovery = 0;
         let wmTimer = null;
+        let tokenForwardingEnabled = false;
         const MAX_RETRIES = 3;
 
         const video = document.getElementById('player');
@@ -385,26 +386,64 @@
         const joinBtn = document.getElementById('join-btn');
         const customFsBtn = document.getElementById('custom-fs-btn');
 
-        // Safely extract both URL-encoded and raw unencoded signed .m3u8 URLs
+        // Supports encoded URLs, raw unencoded URLs with '?'/'&', and separate signature query params
         function extractStreamUrl() {
           const search = window.location.search;
           if (!search) return '';
 
           const params = new URLSearchParams(search);
           const keys = ['url', 'stream', 'get', 'src'];
+          const ignoredKeys = new Set([
+            'm', 'fbclid', 'gclid', 'igshid', 'mc_cid', 'mc_eid'
+          ]);
+          const isIgnoredParam = k => ignoredKeys.has(k.toLowerCase()) || /^utm_/i.test(k);
 
           for (const key of keys) {
             const match = search.match(new RegExp('(?:^|[?&])' + key + '=([^]*)', 'i'));
             if (match && match[1]) {
               const rawVal = match[1];
-              // Encoded URL (e.g. https%3A%2F%2F...) -> let URLSearchParams decode cleanly
-              if (/^https?%3A/i.test(rawVal)) {
-                return (params.get(key) || '').trim();
+
+              // Case 1: URL-encoded stream link (e.g. https%3A%2F%2F...)
+              if (/^(?:https?%3A|%2F%2F)/i.test(rawVal)) {
+                let baseUrl = (params.get(key) || '').trim();
+                const extra = [];
+                const rawParts = search.replace(/^\?/, '').split('&');
+                let skippedMain = false;
+
+                for (const part of rawParts) {
+                  if (!part) continue;
+                  const eqIdx = part.indexOf('=');
+                  const rawKey = eqIdx === -1 ? part : part.slice(0, eqIdx);
+                  let decodedKey = rawKey;
+                  try { decodedKey = decodeURIComponent(rawKey); } catch (e) {}
+
+                  if (!skippedMain && decodedKey.toLowerCase() === key.toLowerCase()) {
+                    skippedMain = true;
+                    continue;
+                  }
+                  if (!isIgnoredParam(decodedKey)) {
+                    extra.push(part);
+                  }
+                }
+
+                if (extra.length) {
+                  baseUrl += (baseUrl.includes('?') ? '&' : '?') + extra.join('&');
+                }
+                return baseUrl;
               }
-              // Unencoded URL (e.g. https://...token=1&sig=2) -> keep its query params,
-              // stripping only trailing platform parameters like Blogger's &m=1 or &fbclid=...
-              if (/^https?:\/\//i.test(rawVal)) {
-                return rawVal.replace(/(?:&(?:m=[01]|fbclid=[^&]*))+$/i, '').trim();
+
+              // Case 2: Raw unencoded stream link (e.g. https://... or //...)
+              if (/^(?:https?:)?\/\//i.test(rawVal)) {
+                let cleaned = rawVal
+                  .replace(/(?:&(?:m=[01]|fbclid=[^&]*|gclid=[^&]*|igshid=[^&]*|mc_cid=[^&]*|mc_eid=[^&]*|utm_[^=]*=[^&]*))+$/i, '')
+                  .trim();
+
+                // Handle separate params without '?' on inner URL (e.g. ?url=https://.../a.m3u8&token=123)
+                if (!cleaned.includes('?') && cleaned.includes('&')) {
+                  const idx = cleaned.indexOf('&');
+                  cleaned = cleaned.slice(0, idx) + '?' + cleaned.slice(idx + 1);
+                }
+                return cleaned;
               }
             }
           }
@@ -489,7 +528,6 @@
           handleFullscreenChange();
         });
 
-        // Use 'F' shortcut and double-click on player via our custom fullscreen handler
         document.addEventListener('keydown', e => {
           if (e.key && e.key.toLowerCase() === 'f' && !e.ctrlKey && !e.metaKey && !e.altKey) {
             toggleFullscreen();
@@ -548,17 +586,16 @@
           wm.classList.add('visible');
         }
 
-        const DIRECT_SRC = extractStreamUrl();
+        const rawSrc = extractStreamUrl();
 
-        if (!DIRECT_SRC) {
+        if (!rawSrc) {
           triggerError('No stream URL provided. Add ?url=<m3u8-link> to the page URL.');
           return;
         }
 
-        // Validate stream URL scheme and warn on Mixed Content
         let parsedUrl;
         try {
-          parsedUrl = new URL(DIRECT_SRC, window.location.href);
+          parsedUrl = new URL(rawSrc, window.location.href);
         } catch (e) {
           triggerError('Invalid stream URL format.');
           return;
@@ -574,15 +611,44 @@
           return;
         }
 
+        const DIRECT_SRC = rawSrc.startsWith('//') ? parsedUrl.href : rawSrc;
+        const masterOrigin = parsedUrl.origin;
+        const masterSearch = parsedUrl.search;
+
         startHardTimeout(15000);
 
         video.addEventListener('playing', () => {
-          retryCount = 0; // Reset retries after successful playback
+          retryCount = 0;
           onVideoReadyToPlay();
           resetWm();
         });
         video.addEventListener('canplay', onVideoReadyToPlay);
         video.addEventListener('loadedmetadata', onVideoReadyToPlay);
+
+        function createTokenLoader() {
+          const DefaultLoader = Hls.DefaultConfig.loader;
+          return function TokenLoader(config) {
+            const loader = new DefaultLoader(config);
+            Object.defineProperties(this, {
+              stats: { get: () => loader.stats },
+              context: { get: () => loader.context }
+            });
+            this.abort = () => loader.abort();
+            this.destroy = () => loader.destroy();
+            this.load = (context, cfg, callbacks) => {
+              if (tokenForwardingEnabled && masterSearch && context && context.url) {
+                try {
+                  const reqUrl = new URL(context.url, DIRECT_SRC);
+                  if (reqUrl.origin === masterOrigin && !reqUrl.search) {
+                    reqUrl.search = masterSearch;
+                    context.url = reqUrl.toString();
+                  }
+                } catch (e) {}
+              }
+              loader.load(context, cfg, callbacks);
+            };
+          };
+        }
 
         function createPlyr(uniqueQualities) {
           if (plyr) return;
@@ -654,10 +720,12 @@
           }
 
           hls = new Hls({
+            loader: createTokenLoader(),
             maxBufferLength: 30,
             maxMaxBufferLength: 60,
-            liveSyncDuration: 8,
-            liveMaxLatencyDuration: 15,
+            backBufferLength: 60,
+            liveSyncDurationCount: 3,
+            liveMaxLatencyDurationCount: 10,
             enableWorker: true,
             lowLatencyMode: false,
           });
@@ -673,16 +741,32 @@
             if (!data.fatal) return;
 
             switch (data.type) {
-              case Hls.ErrorTypes.NETWORK_ERROR:
+              case Hls.ErrorTypes.NETWORK_ERROR: {
+                const httpCode = data.response && data.response.code;
+
+                // If segments/sub-playlists reject with 401/403, auto-forward master query token and retry
+                if ((httpCode === 401 || httpCode === 403) && masterSearch && !tokenForwardingEnabled) {
+                  tokenForwardingEnabled = true;
+                  showLoader('AUTHORIZING STREAM...');
+                  startHardTimeout(15000);
+                  hls.startLoad();
+                  return;
+                }
+
                 if (retryCount < MAX_RETRIES) {
                   retryCount++;
                   showLoader(`RECONNECTING... (${retryCount}/${MAX_RETRIES})`);
                   startHardTimeout(15000);
                   hls.startLoad();
                 } else {
-                  triggerError('Network Error: Maximum retries reached. The stream is currently offline or unreachable due to CORS.');
+                  triggerError(
+                    httpCode
+                      ? `Network Error (HTTP ${httpCode}): Stream rejected the request or expired.`
+                      : 'Network Error: Maximum retries reached. The stream is currently offline or unreachable due to CORS.'
+                  );
                 }
                 break;
+              }
 
               case Hls.ErrorTypes.MEDIA_ERROR:
                 if (retryCount < MAX_RETRIES) {
